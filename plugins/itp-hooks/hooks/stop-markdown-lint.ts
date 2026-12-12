@@ -11,7 +11,9 @@
  * Fail-open everywhere.
  *
  * A file that prettier would blow up by padding a wide table is left unchanged
- * and reported (Phase 0.75; thresholds below).
+ * and reported (Phase 0.75; thresholds below). An agent instruction file
+ * (CLAUDE.md, AGENTS.md, ...) never goes to prettier at all, only to
+ * markdownlint (Phase 0.6).
  */
 
 import { existsSync, readFileSync } from "node:fs";
@@ -52,6 +54,35 @@ const MAX_DIAGNOSTIC_LINES = 20;
 // is the default for a repository that has not written one.
 export const OVERSIZE_GROWTH_RATIO = 2;
 export const OVERSIZE_MIN_GROWTH_BYTES = 32 * 1024;
+
+// --- Agent instruction files (Phase 0.6) ---
+//
+// Agents load these files whole into every session, and Claude Code warns
+// when a CLAUDE.md passes 40,000 characters. Prettier's table alignment adds
+// only spaces, and those count against that limit like any other character.
+// The oversize guard (Phase 0.75) cannot catch this: it lets through anything
+// that adds less than OVERSIZE_MIN_GROWTH_BYTES, and a re-pad of a large
+// instruction file typically adds 8-9 KB. Measured: one CLAUDE.md went from
+// 32,998 bytes to 40,812 characters in a single run, 57% of them padding;
+// another reached 38,775 characters, 15,708 of them padding.
+//
+// So these files skip prettier entirely, by name, and still get markdownlint.
+// A name match has no threshold to tune and no padding heuristic to fool (wide
+// characters, escaped pipes, tables in lists or quotes). markdownlint --fix
+// never aligns a table (MD060, table-column-style, reports alignment but has
+// no fixer), so an unpadded table stays unpadded, and a table that was already
+// padded is left as it was.
+//
+// Matched by basename, case-insensitively: CLAUDE.md, AGENTS.md,
+// CLAUDE.local.md, and `<topic>-CLAUDE.md` spokes that a CLAUDE.md links or
+// imports.
+const AGENT_INSTRUCTION_FILE = /^(?:claude|agents|claude\.local|.+-claude)\.md$/i;
+
+/** True for a file agents load as instructions, which prettier must never pad. */
+export function isAgentInstructionFile(path: string): boolean {
+  const base = path.split(/[\\/]/).pop() ?? "";
+  return AGENT_INSTRUCTION_FILE.test(base);
+}
 
 function collectLines(r: ReturnType<typeof Bun.spawnSync>): string[] {
   return (r.stdout?.toString().trim() || "").split("\n").filter((l) => l.trim());
@@ -252,13 +283,22 @@ function main(): void {
     }
   }
 
+  // --- Phase 0.6: agent instruction files skip prettier (rationale above) ---
+  const instructionFiles = formatFiles.filter(isAgentInstructionFile);
+  let prettierFiles = formatFiles.filter((f) => !isAgentInstructionFile(f));
+  if (hasPrettier && instructionFiles.length > 0) {
+    messages.push(
+      `prettier: skipped ${instructionFiles.length} agent instruction file(s) (CLAUDE.md, AGENTS.md, CLAUDE.local.md, *-CLAUDE.md) so it cannot pad their tables; markdownlint still runs on them`,
+    );
+  }
+
   // --- Phase 0.75: leave alone a file that formatting would blow up ---
   // Only a file whose tables COULD add OVERSIZE_MIN_GROWTH_BYTES is measured
   // (one extra prettier run, to a buffer). A file withheld here is withheld
   // from markdownlint --fix too, so it is left exactly as it was.
-  if (hasPrettier && formatFiles.length > 0) {
+  if (hasPrettier && prettierFiles.length > 0) {
     const kept: string[] = [];
-    for (const f of formatFiles) {
+    for (const f of prettierFiles) {
       let original: Buffer;
       try {
         original = readFileSync(f);
@@ -283,18 +323,21 @@ function main(): void {
         kept.push(f);
       }
     }
-    formatFiles = kept;
+    prettierFiles = kept;
   }
 
+  // markdownlint gets every file prettier may format plus the instruction files.
+  const lintFiles = [...prettierFiles, ...instructionFiles];
+
   // --- Phase 1: prettier --write (auto-fix formatting) ---
-  if (hasPrettier && formatFiles.length > 0) {
+  if (hasPrettier && prettierFiles.length > 0) {
     const prettierResult = Bun.spawnSync(
-      ["prettier", "--write", "--prose-wrap", "preserve", ...formatFiles],
+      ["prettier", "--write", "--prose-wrap", "preserve", ...prettierFiles],
       { stdout: "pipe", stderr: "pipe", timeout: 10000 },
     );
 
     if (prettierResult.exitCode === 0) {
-      messages.push(`prettier: auto-formatted ${formatFiles.length} file(s)`);
+      messages.push(`prettier: auto-formatted ${prettierFiles.length} file(s)`);
     } else {
       const stderr = prettierResult.stderr?.toString().trim() || "";
       if (stderr) {
@@ -307,16 +350,16 @@ function main(): void {
   const hasMarkdownlint =
     Bun.spawnSync(["which", "markdownlint-cli2"], { stdout: "pipe", stderr: "pipe" }).exitCode === 0;
 
-  if (hasMarkdownlint && formatFiles.length > 0) {
+  if (hasMarkdownlint && lintFiles.length > 0) {
     // First pass: auto-fix
-    Bun.spawnSync(["markdownlint-cli2", "--fix", ...formatFiles], {
+    Bun.spawnSync(["markdownlint-cli2", "--fix", ...lintFiles], {
       stdout: "pipe",
       stderr: "pipe",
       timeout: 10000,
     });
 
     // Second pass: report remaining issues
-    const lintResult = Bun.spawnSync(["markdownlint-cli2", ...formatFiles], {
+    const lintResult = Bun.spawnSync(["markdownlint-cli2", ...lintFiles], {
       stdout: "pipe",
       stderr: "pipe",
       timeout: 10000,
