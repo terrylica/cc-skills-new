@@ -49,7 +49,15 @@ A comment containing `MD-TABLE-OK` anywhere in the file silences the per-edit re
 | The repository's `.prettierignore` lists it         | The repository said never to format it; markdownlint has no ignore file of its own, so the hook filters the file list for both | `ignore: skipped N file(s) per .prettierignore`                  |
 | Formatting would blow it up by padding a wide table | Next section                                                                                                                   | `SKIPPED auto-format — prettier would grow it from X to Y bytes` |
 
+A fourth kind skips prettier only: an **agent instruction file** (next section) still gets `markdownlint --fix`, and the report says `prettier: skipped N agent instruction file(s)`.
+
 The report goes to stderr through the Stop orchestrator ([stop-hooks.md](./stop-hooks.md)), so it is in the transcript without keeping the session running.
+
+### Agent instruction files skip prettier
+
+Files named `CLAUDE.md`, `AGENTS.md`, `CLAUDE.local.md` or `<topic>-CLAUDE.md` (matched by basename, case-insensitively, in any directory) never go to prettier. Agents load them whole into every session, and Claude Code warns when a `CLAUDE.md` passes 40,000 characters; the spaces prettier's table alignment adds count against that limit like any other character. The wide-table guard below cannot catch this, because a re-pad of a large instruction file typically adds 8–9 KB, well under its 32 KiB floor. Measured: one `CLAUDE.md` went from 32,998 bytes to 40,812 characters in a single run, 57% of them padding.
+
+A name match was chosen over running prettier and refusing a result that adds padding: it has no threshold to tune and no padding heuristic that wide characters, escaped pipes or tables inside lists and quotes could fool, and prettier always aligns tables under `--prose-wrap preserve`, so the refusal would have fired on nearly every instruction file with a table anyway. markdownlint still runs, and its `--fix` never aligns a table (MD060 can fix only towards the compact or tight style), so an unpadded table stays unpadded and an already-padded one is left as it was.
 
 ### Wide-table padding guard
 
@@ -72,6 +80,6 @@ What to do when a file is reported:
 
 ## Tests
 
-- `hooks/stop-markdown-lint.test.ts` — thresholds (the measured case, small files that double, large files that grow modestly), the upper bound against prettier's real output, and the spawned hook in a scratch repository: a wide-table file stays byte-identical and is reported, small and medium tables are still formatted, a `.prettierignore` entry is still skipped.
+- `hooks/stop-markdown-lint.test.ts` — thresholds (the measured case, small files that double, large files that grow modestly), the upper bound against prettier's real output, and the spawned hook in a scratch repository: a wide-table file stays byte-identical and is reported, small and medium tables are still formatted, a `.prettierignore` entry is still skipped. A second scratch repository reproduces the 8–9 KB instruction-file re-pad: the same 33 KB content is padded past 40,000 characters as `notes.md` but stays byte-identical as `CLAUDE.md`, `AGENTS.md`, `CLAUDE.local.md`, a `*-CLAUDE.md` spoke and nested copies, while markdownlint still fixes an instruction file and the `.prettierignore` and broken-table paths still hold.
 - `hooks/tests/markdown-table-detector.test.ts` — detector corpus (the real gh-fine-grained-pat bug, escaped-`\|` valid tables, fenced-code skip, setext / prose false-positive guards, info-vs-error severity).
 - `hooks/posttooluse-markdown-table-guard.test.ts` — pure gate/eval + spawned end-to-end (broken→block, clean→silent, temp-scratch exempt, non-md skip).

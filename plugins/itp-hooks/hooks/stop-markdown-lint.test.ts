@@ -1,8 +1,9 @@
 import { beforeAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
+  isAgentInstructionFile,
   isOversizedFormat,
   OVERSIZE_GROWTH_RATIO,
   OVERSIZE_MIN_GROWTH_BYTES,
@@ -11,6 +12,7 @@ import {
 
 const HOOK_PATH = join(import.meta.dir, "stop-markdown-lint.ts");
 const PRETTIER_AVAILABLE = Bun.which("prettier") !== null;
+const MARKDOWNLINT_AVAILABLE = Bun.which("markdownlint-cli2") !== null;
 
 /** An unaligned table, the way a script or a person writes one before any formatter runs. */
 function table(rows: string[][]): string {
@@ -50,7 +52,12 @@ function scratchRepo(files: Record<string, string>): string {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "stop-markdown-lint-")));
   const init = Bun.spawnSync(["git", "init", "-q", "-b", "main"], { cwd: dir, stdout: "pipe", stderr: "pipe" });
   if (init.exitCode !== 0) throw new Error(`git init: ${init.stderr.toString()}`);
-  for (const [name, content] of Object.entries(files)) writeFileSync(join(dir, name), content);
+  // Ignore the machine's global excludes file, which may list names such as CLAUDE.local.md.
+  Bun.spawnSync(["git", "config", "core.excludesFile", "/dev/null"], { cwd: dir });
+  for (const [name, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), content);
+  }
   return dir;
 }
 
@@ -186,5 +193,141 @@ describe.skipIf(!PRETTIER_AVAILABLE)("hook process (spawned end-to-end)", () => 
 
   it("counts only the files it formatted", () => {
     expect(report).toContain("prettier: auto-formatted 2 file(s)");
+  });
+});
+
+/**
+ * A synthetic agent instruction file shaped like the damaged ones: about 33 KB of prose and six
+ * unpadded tables, each with one long path and one long reason. Prettier pads it by about 8.8 KB,
+ * which takes it past 40,000 characters yet stays far below the oversize guard's 32 KB floor.
+ * markdownlint --fix leaves it unchanged, so any change in the hook's output is prettier's.
+ */
+function instructionDoc(): string {
+  const parts = ["# Project instructions", ""];
+  for (let s = 0; s < 6; s++) {
+    parts.push(`## Section ${s}`, "");
+    for (let p = 0; p < 9; p++) {
+      parts.push(`Paragraph ${s}.${p}: ${"Keep each rule short and say why it exists. ".repeat(12).trim()}`, "");
+    }
+    const rows = [["Rule", "Where", "Why"], ["---", "---", "---"]];
+    for (let r = 0; r < 14; r++) {
+      const where = r === 0 ? `docs/${"deep/".repeat(6)}spoke.md` : `docs/r${r}.md`;
+      const why = r === 1 ? "Because ".repeat(9).trim() : `reason ${r}`;
+      rows.push([`rule-${s}-${r}`, where, why]);
+    }
+    parts.push(...rows.map((cells) => `| ${cells.join(" | ")} |`), "");
+  }
+  return `${parts.join("\n").trimEnd()}\n`;
+}
+
+const INSTRUCTION_DOC = instructionDoc();
+const CLAUDE_CODE_INSTRUCTION_LIMIT_CHARS = 40_000;
+const INSTRUCTION_NAMES = [
+  "CLAUDE.md",
+  "AGENTS.md",
+  "CLAUDE.local.md",
+  "decisions-topic-CLAUDE.md",
+  "packages/app/CLAUDE.md",
+  "packages/app/AGENTS.md",
+];
+
+/** Lines prettier's alignment produces: a run of two or more spaces before a pipe, or a delimiter cell longer than `---`. */
+function paddedTableLines(text: string): string[] {
+  return text.split("\n").filter((line) => line.startsWith("|") && (/ {2,}\|/.test(line) || /-{4,}/.test(line)));
+}
+
+describe("isAgentInstructionFile", () => {
+  it("matches CLAUDE.md, AGENTS.md, CLAUDE.local.md and *-CLAUDE.md spokes at any depth", () => {
+    for (const name of [...INSTRUCTION_NAMES, "a/b/c/CLAUDE.local.md", "/abs/path/x-y-CLAUDE.md", "dir\\AGENTS.md"]) {
+      expect(isAgentInstructionFile(name)).toBe(true);
+    }
+  });
+
+  it("matches regardless of case, as macOS file systems do", () => {
+    for (const name of ["claude.md", "Agents.md", "claude.local.md", "topic-claude.md"]) {
+      expect(isAgentInstructionFile(name)).toBe(true);
+    }
+  });
+
+  it("does not match other Markdown files", () => {
+    for (const name of [
+      "README.md",
+      "notes.md",
+      "CLAUDE.md.bak",
+      "CLAUDE.txt",
+      "MYCLAUDE.md",
+      "-CLAUDE.md",
+      "claude-notes.md",
+      "AGENTS.override.md",
+      "CLAUDE.md/notes.md",
+    ]) {
+      expect(isAgentInstructionFile(name)).toBe(false);
+    }
+  });
+});
+
+describe.skipIf(!PRETTIER_AVAILABLE)("hook process: agent instruction files are never padded", () => {
+  let dir = "";
+  let report = "";
+  const trailing = "# Rules\n\nTrailing spaces here.   \n\n| a | b |\n| --- | --- |\n| 1 | two words |\n";
+  const brokenTable = "# Rules\n\n| a | b |\n| --- | --- |\n| `x|y` | z |\n";
+
+  beforeAll(() => {
+    const files: Record<string, string> = {
+      "notes.md": INSTRUCTION_DOC,
+      "lint/CLAUDE.md": trailing,
+      "ignored/CLAUDE.md": trailing,
+      "broken/AGENTS.md": brokenTable,
+      ".prettierignore": "ignored/\n",
+    };
+    for (const name of INSTRUCTION_NAMES) files[name] = INSTRUCTION_DOC;
+    dir = scratchRepo(files);
+    report = runHook(dir);
+  }, 60_000);
+
+  it("the fixture is the 8-9 KB re-pad case the oversize guard lets through", () => {
+    const original = Buffer.byteLength(INSTRUCTION_DOC);
+    const formatted = prettierFormattedBytes(dir, "notes.md");
+    expect(paddedTableLines(INSTRUCTION_DOC)).toEqual([]);
+    expect(original).toBeLessThan(CLAUDE_CODE_INSTRUCTION_LIMIT_CHARS);
+    expect(formatted).toBeGreaterThan(CLAUDE_CODE_INSTRUCTION_LIMIT_CHARS);
+    expect(formatted - original).toBeGreaterThan(8 * 1024);
+    expect(formatted - original).toBeLessThan(10 * 1024);
+    expect(isOversizedFormat(original, formatted)).toBe(false);
+  });
+
+  it("still pads the same content in an ordinary .md, so the guard alone would not have saved it", () => {
+    const formatted = readFileSync(join(dir, "notes.md"), "utf8");
+    expect(paddedTableLines(formatted).length).toBeGreaterThan(0);
+    expect(report).not.toContain("notes.md: SKIPPED");
+  });
+
+  it("leaves every instruction file byte-identical, with its tables unpadded", () => {
+    for (const name of INSTRUCTION_NAMES) {
+      const after = readFileSync(join(dir, name), "utf8");
+      expect(paddedTableLines(after)).toEqual([]);
+      expect(after).toBe(INSTRUCTION_DOC);
+    }
+  });
+
+  it("says prettier skipped them, and counts only the file it formatted", () => {
+    expect(report).toContain(`prettier: skipped ${INSTRUCTION_NAMES.length + 1} agent instruction file(s)`);
+    expect(report).toContain("prettier: auto-formatted 1 file(s)");
+  });
+
+  it.skipIf(!MARKDOWNLINT_AVAILABLE)("still runs markdownlint --fix on an instruction file without padding its table", () => {
+    const after = readFileSync(join(dir, "lint/CLAUDE.md"), "utf8");
+    expect(after).toBe(trailing.replace("here.   \n", "here.\n"));
+    expect(paddedTableLines(after)).toEqual([]);
+  });
+
+  it("still honours .prettierignore for an instruction file, for both formatters", () => {
+    expect(readFileSync(join(dir, "ignored/CLAUDE.md"), "utf8")).toBe(trailing);
+    expect(report).toContain("skipped 1 file(s) per .prettierignore");
+  });
+
+  it("still reports a broken table in an instruction file and leaves it alone", () => {
+    expect(readFileSync(join(dir, "broken/AGENTS.md"), "utf8")).toBe(brokenTable);
+    expect(report).toContain("broken/AGENTS.md: SKIPPED auto-format — broken table");
   });
 });
