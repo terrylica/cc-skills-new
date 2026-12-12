@@ -1,3 +1,38 @@
+# [35.9.0](https://github.com/terrylica/cc-skills/compare/v35.8.1...v35.9.0) (2026-12-12)
+
+
+### Bug Fixes
+
+* **itp-hooks:** Stop formatter never pads agent instruction files ([#60](https://github.com/terrylica/cc-skills/issues/60)) ([c0ccfc7](https://github.com/terrylica/cc-skills/commit/c0ccfc75ebe88df3ad27d1d0d96591a8a69ce8fb))
+
+stop-markdown-lint.ts runs prettier --write on every changed .md, and prettier pads every table cell to the widest cell of its column. On an agent instruction file that padding is not harmless: agents load CLAUDE.md and AGENTS.md whole into every session, and Claude Code warns when a CLAUDE.md passes 40,000 characters, spaces included. The wide-table guard only refuses growth of 32 KiB or more, and a re-pad of a large instruction file adds 8-9 KB, so it went straight through. Measured: one CLAUDE.md went from 32,998 bytes to 40,812 characters in a single run, 57% of them padding; another regrew to 38,775 characters, 15,708 of them padding. The hook now sends these files to markdownlint only, never to prettier.
+
+- Matched by basename, case-insensitively, in any directory: CLAUDE.md, AGENTS.md, CLAUDE.local.md and &lt;topic>-CLAUDE.md spokes (isAgentInstructionFile).
+- Why a name match rather than running prettier and refusing a result that adds padding: no threshold to tune, no padding heuristic that wide characters, escaped pipes or tables inside lists and quotes could fool, and no extra prettier run. Prettier always aligns tables under --prose-wrap preserve, so the refusal would have fired on nearly every instruction file with a table anyway.
+- markdownlint --fix still runs on them and never aligns a table: MD060 can only fix towards the compact or tight style. An unpadded table stays unpadded; an already-padded one is left as it was.
+- The broken-table gate and .prettierignore handling run first and are unchanged, so an ignored or broken instruction file is still withheld from both formatters. The wide-table guard now measures only the files prettier may format.
+- The report adds "prettier: skipped N agent instruction file(s)", and "auto-formatted N file(s)" counts only files prettier actually formatted.
+- docs/markdown-table-guard.md gains "Agent instruction files skip prettier".
+
+Verified with hooks/stop-markdown-lint.test.ts (26 tests, 10 new). A synthetic 33,503-byte instruction file with six unpadded tables, which prettier alone grows by 8,850 bytes to 42,353 (under both oversize thresholds, past 40,000), stays byte-identical as CLAUDE.md, AGENTS.md, CLAUDE.local.md, a -CLAUDE.md spoke and nested copies, while the same content as notes.md is still padded. markdownlint still fixes an instruction file without padding its table, and the .prettierignore and broken-table paths still hold. Against the previous hook, 3 of the new tests fail, because it pads every instruction file. Also run: moon run repo:check and tsc on both files.
+
+
+
+### Features
+
+* **ssh-tunnel-companion:** launchd starts a signed runner ([#59](https://github.com/terrylica/cc-skills/issues/59)) ([138a5c6](https://github.com/terrylica/cc-skills/commit/138a5c6095efeacd627366c10d3be3a777fb0921))
+
+System Settings > General > Login Items & Extensions labels each background row by the executable launchd starts. The agent started libexec/ssh-tunnel-companion-runner, a bash script, so its row showed an unsigned script. install.sh now builds a small ad-hoc signed runner (identifier com.cc-skills.ssh-tunnel-companion-runner) and launchd starts that. The runner execs the same bash runner, which still owns the host, the forwards and the ssh options and still execs ssh, so launchd's pid is the ssh pid and KeepAlive supervises the tunnel exactly as before.
+
+- runners/SshTunnelCompanionRunner.swift: execs argv[1] (the bash runner) as itself and passes the rest on; --runner-dry-run prints the command as one JSON line without running it.
+- scripts/install.sh: builds it into ~/Library/Application Support/ssh-tunnel-companion/ as a new file renamed into place, dry-checks it, and fills both paths into the plist. Without swiftc it falls back to starting the bash runner directly, as before. The agent is now booted out and its plist deleted 2 s before the new one is written, and loaded with launchctl bootstrap: Background Task Management keeps the old executable when a loaded plist is only rewritten.
+- launchd plist: ProgramArguments [signed runner, bash runner] in place of Program.
+- scripts/uninstall.sh removes the signed runner; CLAUDE.md describes it.
+
+* **web-forge:** passwordless --org-unit acts on one child organizational unit ([#58](https://github.com/terrylica/cc-skills/issues/58)) ([21b4822](https://github.com/terrylica/cc-skills/commit/21b48223a99022715fe1209cf783feb9bd042662))
+
+Skip passwords can be wanted for one unit only (for example a unit of shared mailboxes) while the rest of the tenant keeps passwords. The recipe acted only on the top unit the page opens with. --org-unit &lt;name> now picks the unit by its name in the page's unit tree and refuses to go on unless the page then says it shows that unit's settings. The change is saved with Save or Override (a child unit's panel says Override), and it is read back on a fresh load of the same unit. Measured live: each tree entry's text starts with icon glyphs from a private-use range and ends with a period, and regex escapes in page code do not survive the trip to the page, so the matching there uses no regex. Tests cover the flag and the tree-text rule.
+
 ## [35.8.1](https://github.com/terrylica/cc-skills/compare/v35.8.0...v35.8.1) (2026-12-09)
 
 

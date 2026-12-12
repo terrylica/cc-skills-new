@@ -1,6 +1,6 @@
 {
   "name": "cc-skills",
-  "version": "35.8.1",
+  "version": "35.9.0",
   "private": true,
   "description": "Claude Code Skills Marketplace: Meta-skills and foundational tools for Claude Code",
   "scripts": {
